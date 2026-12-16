@@ -1,5 +1,12 @@
 # @ftptech/x402-canton-ledger
 
+## 0.6.7
+
+### Patch Changes
+
+- a3d09b5: `pollCompletionUpdateId` waits for a completion up to the new `CantonClient` option `completionWaitMs` (40 s by default) or the `deadline` it is given, whichever comes first; it used to make 20 reads 600 ms apart. A rejected completion keeps its status: `findCompletion` returns it as `status`, and the `SUBMISSION_FAILED` error carries it as `completionStatus`. A completion accepted without an updateId makes it throw `INVALID_RESPONSE` instead of returning an empty id. When no completion arrives, its `INVALID_RESPONSE` message reads `no completion for <submissionId>: <n> reads, <m> failed`, and the error carries `completionWait` (`waitedMs`, `reads`, `failedReads`, `lastError`). Both added error fields are non-enumerable. `interactiveSubmissionExecute` takes `{ timeoutMs }`; with no time left it throws the new code `NOT_SENT` and sends nothing. A request's timeout now starts once it has its token, so a slow token refresh no longer ends as `TIMEOUT` for a request that was never sent.
+- The client refuses a non-finite or non-positive `timeoutMs` or `completionWaitMs` at construction, and a non-finite `deadline` or per-call `timeoutMs` before anything is sent.
+
 ## 0.6.6
 
 ### Patch Changes
