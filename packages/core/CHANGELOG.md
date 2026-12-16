@@ -1,5 +1,11 @@
 # @ftptech/x402-canton-core
 
+## 1.10.0
+
+### Minor Changes
+
+- Wallet primitives for accepting a transfer instruction and for exact input holdings (used by the hosted pay-by-handle flow). `extractTransfer` returns one more field, `executeBeforeUs`, a bigint in microseconds: `JSON.stringify` of its whole result now throws, so convert or drop that field before serializing. Tradecraft canton-swap-amm-vault 1.3.25 is trusted for queued-mode requests.
+
 ## 1.9.3
 
 ### Patch Changes
