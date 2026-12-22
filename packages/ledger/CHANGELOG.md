@@ -1,5 +1,11 @@
 # @ftptech/x402-canton-ledger
 
+## 0.6.8
+
+### Patch Changes
+
+- 76ec6b1: `inspectPreparedTransaction` decodes a prepared transaction once and returns its roots and its V2 signing hash computed over the signed content only, so every encoding of one signed transaction gives the same hash and budget. It returns the submitting parties, and refuses a node id or a node seed given twice and a node id that is not a plain decimal.
+
 ## 0.6.7
 
 ### Patch Changes

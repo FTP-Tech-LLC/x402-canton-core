@@ -1,5 +1,14 @@
 # @ftptech/x402-canton-core
 
+## 1.10.1
+
+### Patch Changes
+
+- de48203: `decimalToAtomicCC` and `atomicToDecimalCC` refuse an amount of more than 38 digits, the most a Daml Numeric 10 holds, before any BigInt work. Converting a digit string of several megabytes took seconds of CPU. The bound is exported as `MAX_AMOUNT_DIGITS`.
+- dd98aaa: `assertPreparedAcceptMatches` bounds a claim the way `assertPreparedTransferMatches` bounds a payment, whenever the issuer is known (`dsoParty` for Canton Coin, `instrumentAdmin` for a registry token). A create the agent signs must also be signed by the issuer. An `Archive` is admitted only of an input contract the issuer signs or of a contract the same transaction created earlier, and never of a contract the agent signs. A Canton Coin claim may leave other owners no more than the sender locked. The captured MainNet accepts pass unchanged, and so does the registry's `ExecutedTransfer` record, which the registrar alone signs.
+- dd98aaa: `assertPreparedWithdrawMatches` binds what a withdraw returns to the offer: each returned Holding must be of the offer's instrument (source the registrar, id the offer's), and together they must hold exactly the offer's amount. A withdraw that returns less, or another token, is refused before signing. It archives only the holding the offer locked and contracts it created, so a withdraw that also archives another of the agent's contracts is refused too.
+- de48203: `decodeInlinePayload` refuses a gzip member whose deflate stream ends before the trailer. Bytes after the stream were ignored, so a member followed by a copy of its own trailer, with or without bytes in between, decoded as if it were clean.
+
 ## 1.10.0
 
 ### Minor Changes

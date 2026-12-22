@@ -58,8 +58,8 @@ function refusal(fn: () => void): string {
 
 /** Same-length mutation of `from` → `to` inside the created Holding's argument
  *  bytes only, so the returned holding names someone else while actAs and the
- *  offer stay intact. */
-function mutateReturnedHolding(b64: string, from: string, to: string): string {
+ *  offer stay intact. `only`: mutate just that occurrence (0-based). */
+function mutateReturnedHolding(b64: string, from: string, to: string, only?: number): string {
   expect(to.length).toBe(from.length);
   const buf = Buffer.from(b64, "base64");
   const arg = (decodePrepared(b64) as unknown as { nodes: Array<{ create?: { argument?: Uint8Array } }> }).nodes.find(
@@ -71,7 +71,7 @@ function mutateReturnedHolding(b64: string, from: string, to: string): string {
   const fromB = Buffer.from(from, "utf8");
   let hits = 0;
   for (let i = buf.indexOf(fromB, off); i !== -1 && i < off + arg.length; i = buf.indexOf(fromB, i + 1)) {
-    Buffer.from(to, "utf8").copy(buf, i);
+    if (only === undefined || only === hits) Buffer.from(to, "utf8").copy(buf, i);
     hits++;
   }
   expect(hits).toBeGreaterThan(0);
@@ -95,6 +95,25 @@ describe("assertPreparedWithdrawMatches — the agent withdrawing its own regist
     const tampered = mutateReturnedHolding(EXAG, PARTY, attacker);
     expect(refusal(() => assertPreparedWithdrawMatches(tampered, exag))).toMatch(
       /holding owned by .*agent::1220f+.*not the agent/
+    );
+  });
+
+  it("refuses a withdraw that returns less than the offer's amount", () => {
+    const tampered = mutateReturnedHolding(EXAG, "0.1808893116", "0.0000000001");
+    expect(refusal(() => assertPreparedWithdrawMatches(tampered, exag))).toMatch(
+      /withdraw returns 0\.0000000001 to the agent, not the offer's 0\.1808893116/
+    );
+  });
+
+  it("refuses a returned holding of another instrument than the offer's", () => {
+    const otherId = mutateReturnedHolding(CETH, "cETH", "cETX");
+    expect(refusal(() => assertPreparedWithdrawMatches(otherId, ceth))).toMatch(
+      /withdraw creates a holding of .*"cETX".* not the offer's instrument/
+    );
+    // Only the instrument's source (the second hit) moves, to a party in the registrar's namespace.
+    const otherSource = mutateReturnedHolding(EXAG, "ember-silver::", "ember-silveX::", 1);
+    expect(refusal(() => assertPreparedWithdrawMatches(otherSource, exag))).toMatch(
+      /withdraw creates a holding of .*ember-silveX::.* not the offer's instrument/
     );
   });
 

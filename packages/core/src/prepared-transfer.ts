@@ -3563,7 +3563,7 @@ function assertCreatesAndRootSigned(
  *      a Splice update that adds one to a transfer does not stop payments.
  * "Earlier" is execution order: pre-order from the root, children in order.
  */
-function assertArchivesBound(decoded: DecodedPrepared, admin: string): void {
+function assertArchivesBound(decoded: DecodedPrepared, admin: string, what = "transfer"): void {
   const byId = new Map(decoded.nodes.map((n) => [n.nodeId, n]));
   const created = new Set<string>();
   const seen = new Set<string>();
@@ -3582,7 +3582,7 @@ function assertArchivesBound(decoded: DecodedPrepared, admin: string): void {
       const signedInput = inputs.length === 1 && inputs[0]!.signatories.includes(admin);
       if (!signedInput && !(cid !== undefined && created.has(cid))) {
         throw new PreparedTransferMismatchError(
-          `relay-prepared transfer archives ${JSON.stringify(cid ?? null)} ` +
+          `relay-prepared ${what} archives ${JSON.stringify(cid ?? null)} ` +
             `(${JSON.stringify(ex.templateQualifiedName ?? null)}), which is neither an input contract the ` +
             `token's issuer signs nor a contract this transaction created earlier — refusing to sign`
         );
@@ -3881,11 +3881,14 @@ const AMULET_TRANSFER_INSTRUCTION_TEMPLATE = "Splice.AmuletTransferInstruction:A
 /** Daml declaration order, measured on the fixtures: AmuletTransferInstruction
  *  {lockedAmulet, transfer}; registry TransferOffer {operator, provider,
  *  transfer}; the token-standard Transfer {sender, receiver, amount,
- *  instrumentId {admin, id}, …}; Amulet {dso, owner, amount}. */
+ *  instrumentId {admin, id}, …}; Amulet {dso, owner, amount {initialAmount,
+ *  …}}; LockedAmulet {amulet, lock}. */
+const AMULET_TI_LOCKED_POS = 0;
 const AMULET_TI_TRANSFER_POS = 1;
 const REGISTRY_OFFER_TRANSFER_POS = 2;
 const TRANSFER_RECEIVER_POS = 1;
 const AMULET_OWNER_POS = 1;
+const AMULET_AMOUNT_POS = 2;
 
 /** A labelled field at its declaration-order position; absent ⇒ refuse. */
 function acceptField(entries: RecordEntry[], position: number, label: string, what: string): Uint8Array {
@@ -3915,7 +3918,7 @@ function acceptedInstruction(
   template: string,
   transferPos: number,
   what: string
-): { signatories: string[]; transfer: RecordEntry[]; transferValue: Uint8Array } {
+): { signatories: string[]; fields: RecordEntry[]; transfer: RecordEntry[]; transferValue: Uint8Array } {
   const inputs = decoded.inputContracts.filter((c) => root.contractId !== undefined && c.contractId === root.contractId);
   if (inputs.length !== 1 || inputs[0]!.templateQualifiedName !== template || inputs[0]!.argument === undefined) {
     throw new PreparedTransferMismatchError(
@@ -3923,8 +3926,19 @@ function acceptedInstruction(
     );
   }
   const ti = inputs[0]!;
-  const transferValue = acceptField(recordEntries(ti.argument!), transferPos, "transfer", "the instruction");
-  return { signatories: ti.signatories, transfer: recordEntries(transferValue), transferValue };
+  const fields = recordEntries(ti.argument!);
+  const transferValue = acceptField(fields, transferPos, "transfer", "the instruction");
+  return { signatories: ti.signatories, fields, transfer: recordEntries(transferValue), transferValue };
+}
+
+/** An Amulet's `amount.initialAmount`. */
+function amuletAmount(amulet: Uint8Array): string {
+  const amount = recordEntries(acceptField(recordEntries(amulet), AMULET_AMOUNT_POS, "amount", "an Amulet"));
+  const leaf = leafOf(acceptField(amount, 0, "initialAmount", "an Amulet's amount"));
+  if (!leaf || leaf.kind !== "numeric") {
+    throw new PreparedTransferMismatchError("accept: an Amulet's initialAmount is not a number — refusing to sign");
+  }
+  return leaf.value;
 }
 
 /** `expectTransfer` against the accepted instruction's signed transfer, read
@@ -4061,6 +4075,41 @@ export function assertPreparedAcceptMatches(
         "Canton Coin accept creates no DSO-signed Amulet owned by the agent — refusing to sign (the value must land on the agent)"
       );
     }
+    // Other owners get at most what the sender locked (its change); a transient does not stay with anyone.
+    const lockedCid = tcContractId(acceptField(ti.fields, AMULET_TI_LOCKED_POS, "lockedAmulet", "the instruction"), "the instruction's lockedAmulet");
+    const locked = decoded.inputContracts.filter((c) => c.contractId === lockedCid);
+    if (
+      locked.length !== 1 ||
+      locked[0]!.templateQualifiedName !== LOCKED_AMULET_TEMPLATE ||
+      !locked[0]!.signatories.includes(expect.dsoParty) ||
+      locked[0]!.argument === undefined
+    ) {
+      throw new PreparedTransferMismatchError(
+        "Canton Coin accept: the instruction's locked amulet is not among the input contracts exactly once as a " +
+          "DSO-signed LockedAmulet — refusing to sign"
+      );
+    }
+    const lockedAmount = amuletAmount(acceptField(recordEntries(locked[0]!.argument), 0, "amulet", "the locked amulet"));
+    const archived = new Set(decoded.exercises.flatMap((e) => (e.choiceId === "Archive" && e.contractId !== undefined ? [e.contractId] : [])));
+    let change = "0";
+    for (const n of decoded.nodes) {
+      const c = n.create;
+      if (c?.templateQualifiedName !== AMULET_TEMPLATE && c?.templateQualifiedName !== LOCKED_AMULET_TEMPLATE) continue;
+      if (!(c.signatories ?? []).includes(expect.dsoParty) || (c.contractId !== undefined && archived.has(c.contractId))) continue;
+      if (c.argument === undefined) {
+        throw new PreparedTransferMismatchError("Canton Coin accept creates an Amulet whose argument could not be decoded — refusing to sign");
+      }
+      const amulet = c.templateQualifiedName === AMULET_TEMPLATE ? c.argument : acceptField(recordEntries(c.argument), 0, "amulet", "a created locked amulet");
+      const owner = acceptParty(acceptField(recordEntries(amulet), AMULET_OWNER_POS, "owner", "a created Amulet"), "an Amulet owner");
+      if (owner !== expect.selfParty) change = addDecimals(change, amuletAmount(amulet));
+    }
+    const atoms = (d: string): bigint => BigInt(addDecimals(d, "0").replace(".", ""));
+    if (atoms(change) > atoms(lockedAmount)) {
+      throw new PreparedTransferMismatchError(
+        `Canton Coin accept creates ${change} CC for owners other than the agent, more than the ${canonicalAmount(lockedAmount)} CC ` +
+          `the sender locked — refusing to sign`
+      );
+    }
   }
 
   // Registry accept shape (see REGISTRY_ACCEPT_CONSEQUENCE_CHOICES). The
@@ -4151,6 +4200,36 @@ export function assertPreparedAcceptMatches(
     }
   }
 
+  // Creates and archives held to the issuer, as assertCreatesAndRootSigned and assertArchivesBound do.
+  const issuer = registryIntent ? expect.instrumentAdmin! : expect.dsoParty;
+  if (issuer !== undefined) {
+    for (const node of decoded.nodes) {
+      const sigs = node.create?.signatories ?? [];
+      if (node.create === undefined || !sigs.includes(expect.selfParty) || sigs.includes(issuer)) continue;
+      throw new PreparedTransferMismatchError(
+        `relay-prepared accept creates ${JSON.stringify(node.create.templateQualifiedName ?? null)} signed by the ` +
+          `agent but not by the issuer ${JSON.stringify(issuer)} — refusing to sign (a contract the agent signs ` +
+          `without the issuer hands the agent's authority to whoever controls its choices)`
+      );
+    }
+    assertArchivesBound(decoded, issuer, "accept");
+    // Honest claims archive the sender's holding and transients, never a contract the agent signs.
+    const agentSigned = new Set<string>();
+    for (const c of decoded.inputContracts) {
+      if (c.contractId !== undefined && c.signatories.includes(expect.selfParty)) agentSigned.add(c.contractId);
+    }
+    for (const n of decoded.nodes) {
+      if (n.create?.contractId !== undefined && (n.create.signatories ?? []).includes(expect.selfParty)) agentSigned.add(n.create.contractId);
+    }
+    const own = decoded.exercises.find((e) => e.choiceId === "Archive" && e.contractId !== undefined && agentSigned.has(e.contractId));
+    if (own !== undefined) {
+      throw new PreparedTransferMismatchError(
+        `relay-prepared accept archives ${JSON.stringify(own.contractId)} (${JSON.stringify(own.templateQualifiedName ?? null)}), ` +
+          `a contract the agent signs — refusing to sign`
+      );
+    }
+  }
+
   assertTimingPlausible(decoded, expect.nowMs ?? Date.now());
 
   assertActAsIsSender(decoded.actAs, expect.selfParty);
@@ -4173,8 +4252,11 @@ export function assertPreparedAcceptMatches(
  *     agent as sender and the expected registrar as admin, and an executeBefore
  *     already past: the receiver can no longer accept;
  *   - every create is a registry Holding signed by the registrar whose owner
- *     is the agent and which names no party outside {agent, registrar, trusted
- *     registry parties}; at least one comes back.
+ *     is the agent, of the offer's instrument, and which names no party outside
+ *     {agent, registrar, trusted registry parties}; at least one comes back,
+ *     and together they hold exactly the offer's amount;
+ *   - it archives only the holding the offer locked (an input the registrar
+ *     signs, named in the offer's inputHoldingCids) and contracts it created.
  *
  * MEASURED on two live MainNet offers a venue left unaccepted (eXAG and cETH,
  * prepared only, agent-wallet/src/__fixtures__/mainnet-registry-withdraw-*):
@@ -4188,14 +4270,21 @@ const WITHDRAW_CONSEQUENCE_CHOICES = ["Archive", EVENT_LOG_HOLDINGS_CHANGE] as c
 /** Daml declaration order, measured on the fixtures: TransferOffer
  *  {operator, provider, transfer, …}; its transfer {sender, receiver, amount,
  *  instrumentId {admin, id}, requestedAt, executeBefore, …}; Holding
- *  {operator, provider, registrar, owner, instrument, label, amount}. */
+ *  {operator, provider, registrar, owner, instrument {source, id, scheme},
+ *  label, amount}. */
 const OFFER_TRANSFER_POS = 2;
 const TRANSFER_SENDER_POS = 0;
+const TRANSFER_AMOUNT_POS = 2;
 const TRANSFER_INSTRUMENT_POS = 3;
 const INSTRUMENT_ADMIN_POS = 0;
+const INSTRUMENT_ID_POS = 1;
 const TRANSFER_EXECUTE_BEFORE_POS = 5;
+const TRANSFER_INPUT_HOLDINGS_POS = 6;
 const HOLDING_REGISTRAR_POS = 2;
 const HOLDING_OWNER_POS = 3;
+const HOLDING_INSTRUMENT_POS = 4;
+const HOLDING_INSTRUMENT_SOURCE_POS = 0;
+const HOLDING_AMOUNT_POS = 6;
 
 /** Caller-intent expectation for a `TransferInstruction_Withdraw` (reclaim) prepare. */
 export interface PreparedWithdrawExpectation {
@@ -4303,6 +4392,8 @@ export function assertPreparedWithdrawMatches(
         `— refusing to sign`
     );
   }
+  const offerId = withdrawLeaf(withdrawField(instrument, INSTRUMENT_ID_POS, "id", "the offer's instrumentId"), "text", "the offer's instrument id");
+  const offerAmount = withdrawLeaf(withdrawField(transfer, TRANSFER_AMOUNT_POS, "amount", "the offer's transfer"), "numeric", "the offer's amount");
   if (!Number.isFinite(expect.onlyIfExpiredAt)) {
     throw new PreparedTransferMismatchError("withdraw: no expiry instant to check the offer against — refusing to sign");
   }
@@ -4327,6 +4418,7 @@ export function assertPreparedWithdrawMatches(
   const admitted = (p: string): boolean =>
     allowed.has(p) || (adminNamespace !== undefined && partyNamespace(p) === adminNamespace);
   let returned = 0;
+  let returnedAmount = "0";
   for (const node of decoded.nodes) {
     if (node.create === undefined) continue;
     if (node.create.templateQualifiedName !== REGISTRY_HOLDING_TEMPLATE) {
@@ -4368,11 +4460,47 @@ export function assertPreparedWithdrawMatches(
           `(the returned holding may name only the agent, the registrar and the trusted registry parties)`
       );
     }
+    const held = recordEntries(withdrawField(holding, HOLDING_INSTRUMENT_POS, "instrument", "the returned holding"));
+    const source = withdrawLeaf(withdrawField(held, HOLDING_INSTRUMENT_SOURCE_POS, "source", "the holding's instrument"), "party", "the holding's instrument source");
+    const id = withdrawLeaf(withdrawField(held, INSTRUMENT_ID_POS, "id", "the holding's instrument"), "text", "the holding's instrument id");
+    if (source !== expect.instrumentAdmin || id !== offerId) {
+      throw new PreparedTransferMismatchError(
+        `withdraw creates a holding of ${JSON.stringify({ source, id })}, not the offer's instrument ` +
+          `${JSON.stringify({ admin: expect.instrumentAdmin, id: offerId })} — refusing to sign`
+      );
+    }
+    returnedAmount = addDecimals(
+      returnedAmount,
+      withdrawLeaf(withdrawField(holding, HOLDING_AMOUNT_POS, "amount", "the returned holding"), "numeric", "the holding's amount")
+    );
     returned += 1;
   }
   if (returned === 0) {
     throw new PreparedTransferMismatchError(
       "withdraw returns no holding to the agent — refusing to sign (the offer's value must come back)"
+    );
+  }
+  if (canonicalAmount(returnedAmount) !== canonicalAmount(offerAmount)) {
+    throw new PreparedTransferMismatchError(
+      `withdraw returns ${returnedAmount} to the agent, not the offer's ${offerAmount} — refusing to sign`
+    );
+  }
+  // What it consumes: the holding the offer locked (a registrar-signed input) and transients.
+  assertArchivesBound(decoded, expect.instrumentAdmin, "withdraw");
+  const lockedHoldings = new Set(
+    readInputHoldingCids(withdrawField(transfer, TRANSFER_INPUT_HOLDINGS_POS, "inputHoldingCids", "the offer's transfer"))
+  );
+  const stray = decoded.exercises.find(
+    (e) =>
+      e.choiceId === "Archive" &&
+      e.contractId !== undefined &&
+      decoded.inputContracts.some((c) => c.contractId === e.contractId) &&
+      !lockedHoldings.has(e.contractId)
+  );
+  if (stray !== undefined) {
+    throw new PreparedTransferMismatchError(
+      `relay-prepared withdraw archives ${JSON.stringify(stray.contractId)} (${JSON.stringify(stray.templateQualifiedName ?? null)}), ` +
+        `an input the offer does not lock — refusing to sign`
     );
   }
 
