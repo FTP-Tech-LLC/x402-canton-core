@@ -8,8 +8,8 @@ client build on.
 
 | Package | Version | Purpose |
 | --- | --- | --- |
-| [`@ftptech/x402-canton-core`](https://www.npmjs.com/package/@ftptech/x402-canton-core) | 1.4.0 | x402 v2 types, Canton network ids, header encoding, atomic amounts, and the payer's verify-before-sign checks. |
-| [`@ftptech/x402-canton-ledger`](https://www.npmjs.com/package/@ftptech/x402-canton-ledger) | 0.6.2 | JSON Ledger API v2 client, Ed25519 external-party signing, and Scan API client. |
+| [`@ftptech/x402-canton-core`](https://www.npmjs.com/package/@ftptech/x402-canton-core) | 1.10.1 | x402 v2 types, Canton network ids, header encoding, atomic amounts, and the payer's verify-before-sign checks. |
+| [`@ftptech/x402-canton-ledger`](https://www.npmjs.com/package/@ftptech/x402-canton-ledger) | 0.6.8 | JSON Ledger API v2 client, Ed25519 external-party signing, and Scan API client. |
 
 See each package README for details:
 [`packages/core`](packages/core/README.md),
