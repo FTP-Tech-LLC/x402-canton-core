@@ -608,6 +608,101 @@ function assertKnownValueMembers(value: Uint8Array): void {
   }
 }
 
+/** The wire type of each `Value` oneof member (value.proto). */
+const VALUE_MEMBER_WIRE = new Map<number, number>([
+  [V_UNIT, WIRE_LEN],
+  [V_BOOL, WIRE_VARINT],
+  [V_INT64, WIRE_VARINT],
+  [V_DATE, WIRE_VARINT],
+  [V_TIMESTAMP, WIRE_64],
+  [V_NUMERIC, WIRE_LEN],
+  [V_PARTY, WIRE_LEN],
+  [V_TEXT, WIRE_LEN],
+  [V_CONTRACT_ID, WIRE_LEN],
+  [V_OPTIONAL, WIRE_LEN],
+  [V_LIST, WIRE_LEN],
+  [V_TEXT_MAP, WIRE_LEN],
+  [V_GEN_MAP, WIRE_LEN],
+  [V_RECORD, WIRE_LEN],
+  [V_VARIANT, WIRE_LEN],
+  [V_ENUM, WIRE_LEN],
+]);
+
+/**
+ * Every `Value` the transaction carries (node payloads and input contracts)
+ * sets exactly one oneof member, in that member's wire type, at every depth.
+ *
+ * The readers here count only the members they read (assertSingleValueMember
+ * leaves out unit, bool, date, contract_id and enum) and take the first one
+ * they know, while the participant keeps the LAST member of a oneof: a deadline
+ * Value holding a timestamp and then a date reads as the timestamp here and as
+ * the date there. Run before the caller-intent pins added for hosted sends and
+ * accepts (executeBeforeExactUs, requireDirect, inputHoldingCidsExact,
+ * instructionCid, expectTransfer), so what they compare is what the participant
+ * reads. Every real MainNet capture in agent-wallet/src/__fixtures__ passes it.
+ * Without those pins the checks stay today's.
+ */
+function assertUnambiguousValues(decoded: DecodedPrepared): void {
+  for (const node of decoded.nodes) {
+    for (const value of node.values) assertUnambiguousValue(value, 0);
+  }
+  for (const value of decoded.inputContractValues) assertUnambiguousValue(value, 0);
+}
+
+function assertUnambiguousValue(value: Uint8Array, depth: number): void {
+  if (depth > MAX_DEPTH) throw new PreparedDecodeError("Value nesting too deep");
+  const members = decodeMessage(value);
+  const m = members[0];
+  if (members.length !== 1 || m === undefined || VALUE_MEMBER_WIRE.get(m.field) !== m.wire) {
+    throw new PreparedDecodeError(
+      `a Daml Value sets ${members.map((f) => `field ${f.field} (wire type ${f.wire})`).join(" and ") || "nothing"} — ` +
+        `refusing to sign (a Value sets exactly one member of its oneof, in that member's wire type; the ` +
+        `participant keeps the last member it reads, so any other encoding can mean something else there)`
+    );
+  }
+  if (m.bytes === undefined) return; // a varint or fixed64 leaf
+  // The Value-typed fields of the container members. A non-repeated message
+  // field that occurs twice is merged by a protobuf reader, so each must occur
+  // once (or, for optional and variant, at most once).
+  const inner = (fields: WireField[], field: number, what: string, min: number): void => {
+    const all = lenFields(fields, field);
+    if (all.length < min || all.length > 1) {
+      throw new PreparedDecodeError(`${what} occurs ${all.length} times — refusing to sign (ambiguous encoding)`);
+    }
+    for (const v of all) assertUnambiguousValue(v, depth + 1);
+  };
+  switch (m.field) {
+    case V_RECORD:
+      for (const rf of lenFields(decodeMessage(m.bytes), RECORD_FIELDS)) {
+        inner(decodeMessage(rf), RF_VALUE, "RecordField.value", 1);
+      }
+      return;
+    case V_LIST:
+      for (const el of lenFields(decodeMessage(m.bytes), LIST_ELEMENTS)) assertUnambiguousValue(el, depth + 1);
+      return;
+    case V_OPTIONAL:
+      inner(decodeMessage(m.bytes), OPTIONAL_VALUE, "Optional.value", 0);
+      return;
+    case V_VARIANT:
+      inner(decodeMessage(m.bytes), VARIANT_VALUE, "Variant.value", 0);
+      return;
+    case V_TEXT_MAP:
+      for (const entry of lenFields(decodeMessage(m.bytes), MAP_ENTRIES)) {
+        inner(decodeMessage(entry), ENTRY_VALUE, "TextMap.Entry.value", 1);
+      }
+      return;
+    case V_GEN_MAP:
+      for (const entry of lenFields(decodeMessage(m.bytes), MAP_ENTRIES)) {
+        const e = decodeMessage(entry);
+        inner(e, ENTRY_KEY, "GenMap.Entry.key", 1);
+        inner(e, ENTRY_VALUE, "GenMap.Entry.value", 1);
+      }
+      return;
+    default:
+      return; // unit, numeric, party, text, contract_id, enum: no Value inside
+  }
+}
+
 /**
  * Recursively collect every party-typed leaf in a `Value` tree, EXCEPT those
  * sitting inside an `instrumentId`-shaped sub-record (admin party at a
@@ -2429,6 +2524,9 @@ interface ExtractedTransfer {
    *  value is a Daml `Time` (microseconds); it is reduced here so callers
    *  compare against a clock rather than re-deriving the unit. */
   executeBeforeMs: number | undefined;
+  /** The same deadline as signed, in MICROSECONDS. `executeBeforeMs` truncates,
+   *  so only this one can be held to an exact instant. */
+  executeBeforeUs: bigint | undefined;
   /** `transfer.meta.values["x402.memo"]`, when present. Undefined means the
    *  entry is absent — which is NOT the same as an empty memo, so callers that
    *  require a memo must distinguish them. */
@@ -2441,10 +2539,16 @@ interface ExtractedTransfer {
  * rather than assume one.
  */
 function readTimestampMs(value: Uint8Array): number | undefined {
+  const micros = readTimestampUs(value);
+  return micros === undefined ? undefined : Number(micros / 1000n);
+}
+
+/** Read a Daml `Time` leaf as the signed microseconds; undefined when the
+ *  field is not a timestamp. */
+function readTimestampUs(value: Uint8Array): bigint | undefined {
   const leaf = leafOf(value);
   if (!leaf || leaf.kind !== "timestamp") return undefined;
-  const micros = BigInt(leaf.value);
-  return Number(micros / 1000n);
+  return BigInt(leaf.value);
 }
 
 /**
@@ -2784,6 +2888,7 @@ function readTransferRecord(transferVal: Uint8Array): ExtractedTransfer {
     instrumentAdmin: instrument.admin,
     instrumentId: instrument.id,
     executeBeforeMs: execE ? readTimestampMs(execE.value) : undefined,
+    executeBeforeUs: execE ? readTimestampUs(execE.value) : undefined,
     inputHoldingCids: inputsE ? readInputHoldingCids(inputsE.value) : [],
     memo: metaE ? readMemo(metaE.value) : undefined,
   };
@@ -2852,6 +2957,23 @@ export interface PreparedTransferExpectation {
    *  passes, a transfer nobody took keeps its input locked and stays
    *  collectable; an earlier one costs only liveness. */
   executeBeforeMaxMs?: number;
+  /** Optional, caller-intent `transfer.executeBefore` in microseconds. When
+   *  supplied, the signed deadline must be present and equal to it exactly:
+   *  a sender that settles by the deadline it wrote down before submitting
+   *  cannot use a transfer that ends a microsecond earlier or later. */
+  executeBeforeExactUs?: bigint | undefined;
+  /** Optional, caller intent: the transfer must reach the receiver in this
+   *  transaction, through exactly one TransferPreapproval_SendV2 on the
+   *  receiver's preapproval for the root amount (`deliversViaAmuletPreapproval`),
+   *  and create no pending instruction, offer or lock, with no rollback node.
+   *  Canton Coin only, so it needs `instrumentAdmin` (the DSO the caller
+   *  trusts): without it the transfer is refused. */
+  requireDirect?: boolean | undefined;
+  /** Optional, caller intent: the holdings the transfer must spend. When
+   *  supplied, the signed `transfer.inputHoldingCids` must be exactly these, no
+   *  more and no other (in any order). A sender that wrote down the holdings it
+   *  spends before submitting can then tell from them whether it landed. */
+  inputHoldingCidsExact?: readonly string[] | undefined;
   /** Optional, caller-intent contract id of the factory the exercise targets.
    *  When supplied, Exercise.contract_id is pinned by exact equality (fail-closed
    *  on divergence) — defense-in-depth closing the resolve→prepare TOCTOU. No-op
@@ -3067,6 +3189,13 @@ export function assertPreparedTransferMatches(
   expect: PreparedTransferExpectation
 ): void {
   const decoded = decodePrepared(preparedTransactionB64);
+  if (
+    expect.executeBeforeExactUs !== undefined ||
+    (expect.requireDirect !== undefined && expect.requireDirect !== false) ||
+    expect.inputHoldingCidsExact !== undefined
+  ) {
+    assertUnambiguousValues(decoded);
+  }
 
   // Node-traversal invariant (shared with the v1 arm): exactly one allowed ROOT
   // exercise & no other root; EVERY node recognized (no node hidden under an
@@ -3181,6 +3310,21 @@ export function assertPreparedTransferMatches(
         "(one holding cannot fund a transfer twice)"
     );
   }
+  if (expect.inputHoldingCidsExact !== undefined) {
+    const want = expect.inputHoldingCidsExact;
+    const pinned = new Set(Array.isArray(want) ? want : []);
+    if (
+      !Array.isArray(want) ||
+      pinned.size !== want.length ||
+      t.inputHoldingCids.length !== want.length ||
+      t.inputHoldingCids.some((cid) => !pinned.has(cid))
+    ) {
+      throw new PreparedTransferMismatchError(
+        `transfer spends ${JSON.stringify(t.inputHoldingCids)} — intended exactly ${JSON.stringify(want)} — ` +
+          `refusing to sign (the sender tells from these holdings whether the transfer landed)`
+      );
+    }
+  }
 
   // Scheme Rule 12: when the caller requires a memo, the transfer must carry
   // exactly it under `x402.memo`. Fail-closed on absent as well as different —
@@ -3285,6 +3429,19 @@ export function assertPreparedTransferMatches(
           `locked and the transfer collectable)`
       );
     }
+  }
+  if (expect.executeBeforeExactUs !== undefined) {
+    const us = t.executeBeforeUs;
+    if (us === undefined || us !== expect.executeBeforeExactUs) {
+      throw new PreparedTransferMismatchError(
+        `transfer executeBefore ${us === undefined ? "(absent)" : `${us} µs`} — intended exactly ` +
+          `${String(expect.executeBeforeExactUs)} µs — refusing to sign (the sender settles this transfer ` +
+          `by the deadline it wrote down)`
+      );
+    }
+  }
+  if (expect.requireDirect !== undefined && expect.requireDirect !== false) {
+    assertDirectDelivery(decoded, t, expect);
   }
 
   // Cross-check the authoritative submitter: REQUIRE a non-empty act_as whose
@@ -3406,7 +3563,7 @@ function assertCreatesAndRootSigned(
  *      a Splice update that adds one to a transfer does not stop payments.
  * "Earlier" is execution order: pre-order from the root, children in order.
  */
-function assertArchivesBound(decoded: DecodedPrepared, admin: string): void {
+function assertArchivesBound(decoded: DecodedPrepared, admin: string, what = "transfer"): void {
   const byId = new Map(decoded.nodes.map((n) => [n.nodeId, n]));
   const created = new Set<string>();
   const seen = new Set<string>();
@@ -3425,7 +3582,7 @@ function assertArchivesBound(decoded: DecodedPrepared, admin: string): void {
       const signedInput = inputs.length === 1 && inputs[0]!.signatories.includes(admin);
       if (!signedInput && !(cid !== undefined && created.has(cid))) {
         throw new PreparedTransferMismatchError(
-          `relay-prepared transfer archives ${JSON.stringify(cid ?? null)} ` +
+          `relay-prepared ${what} archives ${JSON.stringify(cid ?? null)} ` +
             `(${JSON.stringify(ex.templateQualifiedName ?? null)}), which is neither an input contract the ` +
             `token's issuer signs nor a contract this transaction created earlier — refusing to sign`
         );
@@ -3496,6 +3653,60 @@ function assertDeliveryMatchesRoot(
       throw new PreparedTransferMismatchError(
         "relay-prepared transfer delivers through a TransferRule_DirectTransfer that does not move " +
           "the root's sender, receiver, amount and instrument — refusing to sign"
+      );
+    }
+  }
+}
+
+/**
+ * A transfer the caller requires to land in this transaction (`requireDirect`).
+ * A receiver the sender cannot read afterwards is paid only by a one-step
+ * delivery through its own TransferPreapproval: the two-step shape locks the
+ * amount and creates an AmuletTransferInstruction that the receiver may accept
+ * or leave to expire, so nothing is settled when its update id comes back.
+ * Refused: no instrument admin pinned by the caller (the preapproval would be
+ * held only to the DSO the relay wrote), no such delivery of the root amount to
+ * the receiver, a rollback node, a create of a pending instruction, a registry
+ * offer or a lock, or a create whose template cannot be read.
+ */
+function assertDirectDelivery(
+  decoded: DecodedPrepared,
+  t: ExtractedTransfer,
+  expect: PreparedTransferExpectation
+): void {
+  // The admin was pinned to the caller's above, so the preapproval checked
+  // below is the one the trusted DSO signed.
+  if (expect.instrumentAdmin === undefined) {
+    throw new PreparedTransferMismatchError(
+      "a direct transfer was required with no instrument admin pinned — refusing to sign (a delivery " +
+        "through the receiver's preapproval proves Canton Coin only against the DSO the caller trusts)"
+    );
+  }
+  if (decoded.nodes.some((n) => n.kind === "rollback")) {
+    throw new PreparedTransferMismatchError(
+      "relay-prepared transfer contains a rollback node — refusing to sign (a direct transfer's delivery " +
+        "must not be one the transaction rolls back)"
+    );
+  }
+  if (!deliversViaAmuletPreapproval(decoded, expect.receiver, t.instrumentAdmin, expect.amount)) {
+    throw new PreparedTransferMismatchError(
+      "relay-prepared transfer is not a one-step delivery through the receiver's TransferPreapproval — " +
+        "refusing to sign (a direct transfer was required; without one the amount waits for the receiver " +
+        "as a pending instruction)"
+    );
+  }
+  const pendingShapes: readonly string[] = [
+    AMULET_TRANSFER_INSTRUCTION_TEMPLATE,
+    REGISTRY_TRANSFER_OFFER_TEMPLATE,
+    LOCKED_AMULET_TEMPLATE,
+  ];
+  for (const node of decoded.nodes) {
+    if (node.create === undefined) continue;
+    const tmpl = node.create.templateQualifiedName;
+    if (tmpl === undefined || pendingShapes.includes(tmpl)) {
+      throw new PreparedTransferMismatchError(
+        `relay-prepared transfer creates ${JSON.stringify(tmpl ?? null)} — refusing to sign (a direct ` +
+          `transfer creates no pending instruction, offer or lock, and each create must be readable)`
       );
     }
   }
@@ -3652,6 +3863,17 @@ export interface PreparedAcceptExpectation {
    *  AmuletTransferInstruction signed by the DSO that names the agent as
    *  receiver, and the agent must get an Amulet the DSO signs. */
   dsoParty?: string;
+  /** The instruction the caller asked to accept: the root must be exercised on
+   *  exactly this contract. */
+  instructionCid?: string | undefined;
+  /** The accepted instruction's signed transfer must have exactly this sender
+   *  and amount, and carry this executeBefore in microseconds when one is
+   *  given, on top of the receiver and issuer checks. Canton Coin, with
+   *  `dsoParty`: the instrument must be the DSO's Amulet. A registry claim
+   *  (`instrumentAdmin`): the instrument admin must be that registrar. A Canton
+   *  Coin claim without `dsoParty` cannot read the instruction, so the accept is
+   *  refused, never left unchecked. */
+  expectTransfer?: { sender: string; amount: string; executeBeforeUs?: bigint | undefined } | undefined;
 }
 
 /** `module:entity` of the Splice Canton Coin transfer instruction. */
@@ -3659,11 +3881,14 @@ const AMULET_TRANSFER_INSTRUCTION_TEMPLATE = "Splice.AmuletTransferInstruction:A
 /** Daml declaration order, measured on the fixtures: AmuletTransferInstruction
  *  {lockedAmulet, transfer}; registry TransferOffer {operator, provider,
  *  transfer}; the token-standard Transfer {sender, receiver, amount,
- *  instrumentId {admin, id}, …}; Amulet {dso, owner, amount}. */
+ *  instrumentId {admin, id}, …}; Amulet {dso, owner, amount {initialAmount,
+ *  …}}; LockedAmulet {amulet, lock}. */
+const AMULET_TI_LOCKED_POS = 0;
 const AMULET_TI_TRANSFER_POS = 1;
 const REGISTRY_OFFER_TRANSFER_POS = 2;
 const TRANSFER_RECEIVER_POS = 1;
 const AMULET_OWNER_POS = 1;
+const AMULET_AMOUNT_POS = 2;
 
 /** A labelled field at its declaration-order position; absent ⇒ refuse. */
 function acceptField(entries: RecordEntry[], position: number, label: string, what: string): Uint8Array {
@@ -3693,7 +3918,7 @@ function acceptedInstruction(
   template: string,
   transferPos: number,
   what: string
-): { signatories: string[]; transfer: RecordEntry[] } {
+): { signatories: string[]; fields: RecordEntry[]; transfer: RecordEntry[]; transferValue: Uint8Array } {
   const inputs = decoded.inputContracts.filter((c) => root.contractId !== undefined && c.contractId === root.contractId);
   if (inputs.length !== 1 || inputs[0]!.templateQualifiedName !== template || inputs[0]!.argument === undefined) {
     throw new PreparedTransferMismatchError(
@@ -3701,10 +3926,52 @@ function acceptedInstruction(
     );
   }
   const ti = inputs[0]!;
-  return {
-    signatories: ti.signatories,
-    transfer: recordEntries(acceptField(recordEntries(ti.argument!), transferPos, "transfer", "the instruction")),
-  };
+  const fields = recordEntries(ti.argument!);
+  const transferValue = acceptField(fields, transferPos, "transfer", "the instruction");
+  return { signatories: ti.signatories, fields, transfer: recordEntries(transferValue), transferValue };
+}
+
+/** An Amulet's `amount.initialAmount`. */
+function amuletAmount(amulet: Uint8Array): string {
+  const amount = recordEntries(acceptField(recordEntries(amulet), AMULET_AMOUNT_POS, "amount", "an Amulet"));
+  const leaf = leafOf(acceptField(amount, 0, "initialAmount", "an Amulet's amount"));
+  if (!leaf || leaf.kind !== "numeric") {
+    throw new PreparedTransferMismatchError("accept: an Amulet's initialAmount is not a number — refusing to sign");
+  }
+  return leaf.value;
+}
+
+/** `expectTransfer` against the accepted instruction's signed transfer, read
+ *  like every other token-standard Transfer. `instrument` is what the issuer
+ *  check already holds the instruction to: the DSO's Amulet for Canton Coin,
+ *  the registrar for a registry token. */
+function assertAcceptedTransfer(
+  d: ExtractedTransfer,
+  want: NonNullable<PreparedAcceptExpectation["expectTransfer"]>,
+  instrument: { admin: string; id?: string; what: string },
+  what: string
+): void {
+  const bad: string[] = [];
+  if (d.sender !== want.sender) {
+    bad.push(`sender ${JSON.stringify(d.sender)} (expected ${JSON.stringify(want.sender)})`);
+  }
+  if (canonicalAmount(d.amount) !== canonicalAmount(want.amount)) {
+    bad.push(`amount ${JSON.stringify(d.amount)} (expected ${JSON.stringify(want.amount)})`);
+  }
+  if (d.instrumentAdmin !== instrument.admin || (instrument.id !== undefined && d.instrumentId !== instrument.id)) {
+    bad.push(`instrument ${JSON.stringify({ admin: d.instrumentAdmin, id: d.instrumentId })} (expected ${instrument.what})`);
+  }
+  if (want.executeBeforeUs !== undefined && d.executeBeforeUs !== want.executeBeforeUs) {
+    bad.push(
+      `executeBefore ${d.executeBeforeUs === undefined ? "(absent)" : `${d.executeBeforeUs} µs`} ` +
+        `(expected ${String(want.executeBeforeUs)} µs)`
+    );
+  }
+  if (bad.length > 0) {
+    throw new PreparedTransferMismatchError(
+      `${what}: the instruction is not the one expected: ${bad.join("; ")} — refusing to sign`
+    );
+  }
 }
 
 /**
@@ -3721,6 +3988,9 @@ export function assertPreparedAcceptMatches(
   expect: PreparedAcceptExpectation
 ): void {
   const decoded = decodePrepared(preparedTransactionB64);
+  if (expect.instructionCid !== undefined || expect.expectTransfer !== undefined) {
+    assertUnambiguousValues(decoded);
+  }
 
   const registryIntent = expect.instrumentAdmin !== undefined;
   const { exercise: root } = assertSingleAllowedRootExercise(
@@ -3729,6 +3999,21 @@ export function assertPreparedAcceptMatches(
     ACCEPT_CHOICE,
     registryIntent ? REGISTRY_ACCEPT_CONSEQUENCE_CHOICES : ACCEPT_CONSEQUENCE_CHOICES
   );
+
+  if (expect.instructionCid !== undefined && root.contractId !== expect.instructionCid) {
+    throw new PreparedTransferMismatchError(
+      `accept targets ${JSON.stringify(root.contractId ?? null)}, not the instruction ` +
+        `${JSON.stringify(expect.instructionCid)} — refusing to sign`
+    );
+  }
+  // A Canton Coin claim reads the instruction only with the DSO below, so an
+  // expectation that would never reach that read is refused, not skipped.
+  if (expect.expectTransfer !== undefined && !registryIntent && expect.dsoParty === undefined) {
+    throw new PreparedTransferMismatchError(
+      "accept: expectTransfer on a Canton Coin claim needs dsoParty, without which the instruction is not " +
+        "read — refusing to sign"
+    );
+  }
 
   // WHOSE instruction it is. Template names alone prove nothing when the relay
   // may run the agent's participant (a look-alike package can reuse them); the
@@ -3748,6 +4033,14 @@ export function assertPreparedAcceptMatches(
         `registry accept: the offer pays ${JSON.stringify(receiver)}, not the agent — refusing to sign`
       );
     }
+    if (expect.expectTransfer !== undefined) {
+      assertAcceptedTransfer(
+        readTransferRecord(ti.transferValue),
+        expect.expectTransfer,
+        { admin: expect.instrumentAdmin!, what: "the registrar's token" },
+        "registry accept"
+      );
+    }
   } else if (expect.dsoParty !== undefined) {
     const ti = acceptedInstruction(decoded, root, AMULET_TRANSFER_INSTRUCTION_TEMPLATE, AMULET_TI_TRANSFER_POS, "Canton Coin accept");
     if (!ti.signatories.includes(expect.dsoParty)) {
@@ -3762,6 +4055,14 @@ export function assertPreparedAcceptMatches(
         `Canton Coin accept: the instruction pays ${JSON.stringify(receiver)}, not the agent — refusing to sign`
       );
     }
+    if (expect.expectTransfer !== undefined) {
+      assertAcceptedTransfer(
+        readTransferRecord(ti.transferValue),
+        expect.expectTransfer,
+        { admin: expect.dsoParty, id: "Amulet", what: "Canton Coin" },
+        "Canton Coin accept"
+      );
+    }
     // The real accept creates the agent's Amulet (and the sender's change), all
     // DSO-signed; at least one must be the agent's.
     const mine = decoded.nodes.filter((n) => {
@@ -3772,6 +4073,41 @@ export function assertPreparedAcceptMatches(
     if (mine.length === 0) {
       throw new PreparedTransferMismatchError(
         "Canton Coin accept creates no DSO-signed Amulet owned by the agent — refusing to sign (the value must land on the agent)"
+      );
+    }
+    // Other owners get at most what the sender locked (its change); a transient does not stay with anyone.
+    const lockedCid = tcContractId(acceptField(ti.fields, AMULET_TI_LOCKED_POS, "lockedAmulet", "the instruction"), "the instruction's lockedAmulet");
+    const locked = decoded.inputContracts.filter((c) => c.contractId === lockedCid);
+    if (
+      locked.length !== 1 ||
+      locked[0]!.templateQualifiedName !== LOCKED_AMULET_TEMPLATE ||
+      !locked[0]!.signatories.includes(expect.dsoParty) ||
+      locked[0]!.argument === undefined
+    ) {
+      throw new PreparedTransferMismatchError(
+        "Canton Coin accept: the instruction's locked amulet is not among the input contracts exactly once as a " +
+          "DSO-signed LockedAmulet — refusing to sign"
+      );
+    }
+    const lockedAmount = amuletAmount(acceptField(recordEntries(locked[0]!.argument), 0, "amulet", "the locked amulet"));
+    const archived = new Set(decoded.exercises.flatMap((e) => (e.choiceId === "Archive" && e.contractId !== undefined ? [e.contractId] : [])));
+    let change = "0";
+    for (const n of decoded.nodes) {
+      const c = n.create;
+      if (c?.templateQualifiedName !== AMULET_TEMPLATE && c?.templateQualifiedName !== LOCKED_AMULET_TEMPLATE) continue;
+      if (!(c.signatories ?? []).includes(expect.dsoParty) || (c.contractId !== undefined && archived.has(c.contractId))) continue;
+      if (c.argument === undefined) {
+        throw new PreparedTransferMismatchError("Canton Coin accept creates an Amulet whose argument could not be decoded — refusing to sign");
+      }
+      const amulet = c.templateQualifiedName === AMULET_TEMPLATE ? c.argument : acceptField(recordEntries(c.argument), 0, "amulet", "a created locked amulet");
+      const owner = acceptParty(acceptField(recordEntries(amulet), AMULET_OWNER_POS, "owner", "a created Amulet"), "an Amulet owner");
+      if (owner !== expect.selfParty) change = addDecimals(change, amuletAmount(amulet));
+    }
+    const atoms = (d: string): bigint => BigInt(addDecimals(d, "0").replace(".", ""));
+    if (atoms(change) > atoms(lockedAmount)) {
+      throw new PreparedTransferMismatchError(
+        `Canton Coin accept creates ${change} CC for owners other than the agent, more than the ${canonicalAmount(lockedAmount)} CC ` +
+          `the sender locked — refusing to sign`
       );
     }
   }
@@ -3864,6 +4200,36 @@ export function assertPreparedAcceptMatches(
     }
   }
 
+  // Creates and archives held to the issuer, as assertCreatesAndRootSigned and assertArchivesBound do.
+  const issuer = registryIntent ? expect.instrumentAdmin! : expect.dsoParty;
+  if (issuer !== undefined) {
+    for (const node of decoded.nodes) {
+      const sigs = node.create?.signatories ?? [];
+      if (node.create === undefined || !sigs.includes(expect.selfParty) || sigs.includes(issuer)) continue;
+      throw new PreparedTransferMismatchError(
+        `relay-prepared accept creates ${JSON.stringify(node.create.templateQualifiedName ?? null)} signed by the ` +
+          `agent but not by the issuer ${JSON.stringify(issuer)} — refusing to sign (a contract the agent signs ` +
+          `without the issuer hands the agent's authority to whoever controls its choices)`
+      );
+    }
+    assertArchivesBound(decoded, issuer, "accept");
+    // Honest claims archive the sender's holding and transients, never a contract the agent signs.
+    const agentSigned = new Set<string>();
+    for (const c of decoded.inputContracts) {
+      if (c.contractId !== undefined && c.signatories.includes(expect.selfParty)) agentSigned.add(c.contractId);
+    }
+    for (const n of decoded.nodes) {
+      if (n.create?.contractId !== undefined && (n.create.signatories ?? []).includes(expect.selfParty)) agentSigned.add(n.create.contractId);
+    }
+    const own = decoded.exercises.find((e) => e.choiceId === "Archive" && e.contractId !== undefined && agentSigned.has(e.contractId));
+    if (own !== undefined) {
+      throw new PreparedTransferMismatchError(
+        `relay-prepared accept archives ${JSON.stringify(own.contractId)} (${JSON.stringify(own.templateQualifiedName ?? null)}), ` +
+          `a contract the agent signs — refusing to sign`
+      );
+    }
+  }
+
   assertTimingPlausible(decoded, expect.nowMs ?? Date.now());
 
   assertActAsIsSender(decoded.actAs, expect.selfParty);
@@ -3886,8 +4252,11 @@ export function assertPreparedAcceptMatches(
  *     agent as sender and the expected registrar as admin, and an executeBefore
  *     already past: the receiver can no longer accept;
  *   - every create is a registry Holding signed by the registrar whose owner
- *     is the agent and which names no party outside {agent, registrar, trusted
- *     registry parties}; at least one comes back.
+ *     is the agent, of the offer's instrument, and which names no party outside
+ *     {agent, registrar, trusted registry parties}; at least one comes back,
+ *     and together they hold exactly the offer's amount;
+ *   - it archives only the holding the offer locked (an input the registrar
+ *     signs, named in the offer's inputHoldingCids) and contracts it created.
  *
  * MEASURED on two live MainNet offers a venue left unaccepted (eXAG and cETH,
  * prepared only, agent-wallet/src/__fixtures__/mainnet-registry-withdraw-*):
@@ -3901,14 +4270,21 @@ const WITHDRAW_CONSEQUENCE_CHOICES = ["Archive", EVENT_LOG_HOLDINGS_CHANGE] as c
 /** Daml declaration order, measured on the fixtures: TransferOffer
  *  {operator, provider, transfer, …}; its transfer {sender, receiver, amount,
  *  instrumentId {admin, id}, requestedAt, executeBefore, …}; Holding
- *  {operator, provider, registrar, owner, instrument, label, amount}. */
+ *  {operator, provider, registrar, owner, instrument {source, id, scheme},
+ *  label, amount}. */
 const OFFER_TRANSFER_POS = 2;
 const TRANSFER_SENDER_POS = 0;
+const TRANSFER_AMOUNT_POS = 2;
 const TRANSFER_INSTRUMENT_POS = 3;
 const INSTRUMENT_ADMIN_POS = 0;
+const INSTRUMENT_ID_POS = 1;
 const TRANSFER_EXECUTE_BEFORE_POS = 5;
+const TRANSFER_INPUT_HOLDINGS_POS = 6;
 const HOLDING_REGISTRAR_POS = 2;
 const HOLDING_OWNER_POS = 3;
+const HOLDING_INSTRUMENT_POS = 4;
+const HOLDING_INSTRUMENT_SOURCE_POS = 0;
+const HOLDING_AMOUNT_POS = 6;
 
 /** Caller-intent expectation for a `TransferInstruction_Withdraw` (reclaim) prepare. */
 export interface PreparedWithdrawExpectation {
@@ -4016,6 +4392,8 @@ export function assertPreparedWithdrawMatches(
         `— refusing to sign`
     );
   }
+  const offerId = withdrawLeaf(withdrawField(instrument, INSTRUMENT_ID_POS, "id", "the offer's instrumentId"), "text", "the offer's instrument id");
+  const offerAmount = withdrawLeaf(withdrawField(transfer, TRANSFER_AMOUNT_POS, "amount", "the offer's transfer"), "numeric", "the offer's amount");
   if (!Number.isFinite(expect.onlyIfExpiredAt)) {
     throw new PreparedTransferMismatchError("withdraw: no expiry instant to check the offer against — refusing to sign");
   }
@@ -4040,6 +4418,7 @@ export function assertPreparedWithdrawMatches(
   const admitted = (p: string): boolean =>
     allowed.has(p) || (adminNamespace !== undefined && partyNamespace(p) === adminNamespace);
   let returned = 0;
+  let returnedAmount = "0";
   for (const node of decoded.nodes) {
     if (node.create === undefined) continue;
     if (node.create.templateQualifiedName !== REGISTRY_HOLDING_TEMPLATE) {
@@ -4081,11 +4460,47 @@ export function assertPreparedWithdrawMatches(
           `(the returned holding may name only the agent, the registrar and the trusted registry parties)`
       );
     }
+    const held = recordEntries(withdrawField(holding, HOLDING_INSTRUMENT_POS, "instrument", "the returned holding"));
+    const source = withdrawLeaf(withdrawField(held, HOLDING_INSTRUMENT_SOURCE_POS, "source", "the holding's instrument"), "party", "the holding's instrument source");
+    const id = withdrawLeaf(withdrawField(held, INSTRUMENT_ID_POS, "id", "the holding's instrument"), "text", "the holding's instrument id");
+    if (source !== expect.instrumentAdmin || id !== offerId) {
+      throw new PreparedTransferMismatchError(
+        `withdraw creates a holding of ${JSON.stringify({ source, id })}, not the offer's instrument ` +
+          `${JSON.stringify({ admin: expect.instrumentAdmin, id: offerId })} — refusing to sign`
+      );
+    }
+    returnedAmount = addDecimals(
+      returnedAmount,
+      withdrawLeaf(withdrawField(holding, HOLDING_AMOUNT_POS, "amount", "the returned holding"), "numeric", "the holding's amount")
+    );
     returned += 1;
   }
   if (returned === 0) {
     throw new PreparedTransferMismatchError(
       "withdraw returns no holding to the agent — refusing to sign (the offer's value must come back)"
+    );
+  }
+  if (canonicalAmount(returnedAmount) !== canonicalAmount(offerAmount)) {
+    throw new PreparedTransferMismatchError(
+      `withdraw returns ${returnedAmount} to the agent, not the offer's ${offerAmount} — refusing to sign`
+    );
+  }
+  // What it consumes: the holding the offer locked (a registrar-signed input) and transients.
+  assertArchivesBound(decoded, expect.instrumentAdmin, "withdraw");
+  const lockedHoldings = new Set(
+    readInputHoldingCids(withdrawField(transfer, TRANSFER_INPUT_HOLDINGS_POS, "inputHoldingCids", "the offer's transfer"))
+  );
+  const stray = decoded.exercises.find(
+    (e) =>
+      e.choiceId === "Archive" &&
+      e.contractId !== undefined &&
+      decoded.inputContracts.some((c) => c.contractId === e.contractId) &&
+      !lockedHoldings.has(e.contractId)
+  );
+  if (stray !== undefined) {
+    throw new PreparedTransferMismatchError(
+      `relay-prepared withdraw archives ${JSON.stringify(stray.contractId)} (${JSON.stringify(stray.templateQualifiedName ?? null)}), ` +
+        `an input the offer does not lock — refusing to sign`
     );
   }
 
@@ -5224,12 +5639,15 @@ export function assertPreparedTcCancelOrder(
 /** Tradecraft package ids that define `SettlementWithdrawalRequest` (added in
  *  DAR 1.3.12), newest first. A later Tradecraft release must be added here (or
  *  passed by the caller) before its requests sign.
+ *  - 1.3.25: from the official DAR (sha256 d9bd548c…af37, SDK 3.5.1); the
+ *    venue's AMMRules run it by 2026-12-15.
  *  - 1.3.22: from the official DAR (sha256 51f585fb…ad29, SDK 3.5.1); the
  *    venue's AMMRules disclosures run it by 2026-11-24.
  *  - 1.3.17: from the official DAR (sha256 6e27cc48…b009, SDK 3.5.1); the
  *    venue's AMMRules disclosure moved to it by 2026-11-03.
  *  - 1.3.12: measured on MainNet, 2026-10-17. */
 export const KNOWN_TRADECRAFT_PACKAGE_IDS: readonly string[] = [
+  "7026c42d3a1005fdc04faca4eaa4b2bf5ed280dcf59bf3dc208e3834659f126a", // canton-swap-amm-vault 1.3.25
   "734126bf069cd4632ee25264ad7e42307a2cd60d9d210ef4e418262fd7479371", // canton-swap-amm-vault 1.3.22
   "cc7b9c858ede67e7fbde2b7e557da1e63dfccee56bdd7ce63734ee2d3e9a7dfe", // canton-swap-amm-vault 1.3.17
   "97571dd8610f5d98ec99ebd5bee9edb09d44a7a025b9d088517bde0bfb3bc2dc", // canton-swap-amm-vault 1.3.12
